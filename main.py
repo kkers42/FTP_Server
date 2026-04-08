@@ -335,6 +335,89 @@ async def chat(request: Request):
     return {"reply": reply, "model": model_label}
 
 
+# ── Routes: Save AI document to file storage ──────────────────────────────────
+@app.post("/api/files/save-doc")
+async def save_doc(request: Request):
+    """Save AI-generated content as a text/markdown/csv file to the shared file root."""
+    user = get_current_user(request)
+    body = await request.json()
+    filename = body.get("filename", "").strip()
+    content = body.get("content", "")
+    folder = body.get("folder", "")  # optional subfolder
+
+    if not filename:
+        raise HTTPException(status_code=400, detail="filename is required")
+
+    # Only allow safe document extensions
+    allowed_ext = {".txt", ".md", ".csv"}
+    suffix = Path(filename).suffix.lower()
+    if suffix not in allowed_ext:
+        filename = filename + ".txt"
+
+    dest = safe_path(folder) / filename
+    async with aiofiles.open(dest, "w", encoding="utf-8") as f:
+        await f.write(content)
+
+    return {"message": f"Saved {filename}", "path": str(Path(folder) / filename) if folder else filename}
+
+
+# ── Routes: Printer status ────────────────────────────────────────────────────
+BAMBU_HOST        = os.getenv("BAMBU_HOST", "")          # e.g. 192.168.1.50
+BAMBU_ACCESS_CODE = os.getenv("BAMBU_ACCESS_CODE", "")   # printer access code
+BAMBU_SERIAL      = os.getenv("BAMBU_SERIAL", "")        # printer serial number
+
+
+@app.get("/api/printer/status")
+async def printer_status(request: Request):
+    """Poll the Bambu H2D local HTTP API and return availability + print state."""
+    get_current_user(request)
+
+    if not BAMBU_HOST:
+        return JSONResponse({"error": "BAMBU_HOST not configured"}, status_code=503)
+
+    url = f"http://{BAMBU_HOST}:8988/query"
+    headers = {}
+    if BAMBU_ACCESS_CODE:
+        headers["Authorization"] = f"Bearer {BAMBU_ACCESS_CODE}"
+
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(url, headers=headers)
+        if resp.status_code != 200:
+            return JSONResponse({"error": f"Printer returned {resp.status_code}"}, status_code=502)
+
+        raw = resp.json()
+        # Bambu local API nests data under "print"
+        p = raw.get("print", raw)
+
+        state    = p.get("gcode_state", p.get("state", "unknown"))
+        job      = p.get("subtask_name", p.get("gcode_file", ""))
+        progress = p.get("mc_percent", p.get("print_percent"))
+        nozzle   = p.get("nozzle_temper", p.get("nozzle_temp"))
+        bed      = p.get("bed_temper", p.get("bed_temp"))
+
+        # ETA: remaining seconds → human string
+        eta_str = None
+        remaining = p.get("mc_remaining_time", p.get("remaining_time"))
+        if remaining and int(remaining) > 0:
+            mins = int(remaining)
+            eta_str = f"{mins // 60}h {mins % 60}m" if mins >= 60 else f"{mins}m"
+
+        return {
+            "state":       state,
+            "job":         job or None,
+            "progress":    progress,
+            "nozzle_temp": round(float(nozzle), 1) if nozzle is not None else None,
+            "bed_temp":    round(float(bed), 1)    if bed    is not None else None,
+            "eta":         eta_str,
+        }
+
+    except httpx.ConnectError:
+        return JSONResponse({"error": "Cannot reach printer"}, status_code=503)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
 # ── Routes: Terminal (SSH passthrough) ────────────────────────────────────────
 @app.get("/terminal", response_class=HTMLResponse)
 async def terminal_page(request: Request):
